@@ -119,6 +119,87 @@ const LISTOGS_CHANGELOG = [
   },
 ];
 
+// Pure URL/bracket-code -> { type, id } detection (same rules as the input
+// handler). Used to re-derive the type when restoring a saved input.
+function detectDiscogsInput(value) {
+  const v = String(value || '').trim();
+  const patterns = [
+    [/discogs\.com\/(?:[a-z]{2}\/)?artist\/(\d+)/i, 'artist'],
+    [/discogs\.com\/(?:[a-z]{2}\/)?label\/(\d+)/i, 'label'],
+    [/discogs\.com\/(?:[a-z]{2}\/)?master\/(\d+)/i, 'master'],
+    [/discogs\.com\/(?:[a-z]{2}\/)?release\/(\d+)/i, 'release'],
+    [/discogs\.com\/(?:[a-z]{2}\/)?lists\/[^\/]+\/(\d+)/i, 'list'],
+    [/discogs\.com\/(?:[a-z]{2}\/)?lists\/(\d+)/i, 'list'],
+    [/^\[a(\d+)\]$/, 'artist'],
+    [/^\[l(\d+)\]$/, 'label'],
+    [/^\[r(\d+)\]$/, 'release'],
+    [/^\[m(\d+)\]$/, 'master'],
+  ];
+  for (const [re, type] of patterns) {
+    const m = v.match(re);
+    if (m && m[1]) return { type, id: m[1] };
+  }
+  return null;
+}
+
+// Live countdown shown while the server is waiting out a Discogs 429.
+// `localRetryAt` is stamped on receipt (client clock) so server/client clock
+// skew can't distort the countdown.
+function DiscogsRateLimitNotice({ rateLimit, t, darkMode }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 250);
+    return () => clearInterval(id);
+  }, []);
+  if (!rateLimit) return null;
+  const waitMs = Math.max(1, rateLimit.waitMs || 1);
+  const remainingMs = Math.max(0, (rateLimit.localRetryAt || 0) - now);
+  const remainingSec = Math.ceil(remainingMs / 1000);
+  const pct = Math.min(100, ((waitMs - remainingMs) / waitMs) * 100);
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      style={{
+        marginTop: 12,
+        padding: '10px 12px',
+        background: t.warnBg,
+        border: `1px solid ${darkMode ? '#665a20' : '#ffeaa7'}`,
+        borderRadius: 6,
+        color: t.text,
+        fontSize: 13,
+      }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+        <span style={{ fontWeight: 600 }}>
+          ⏳ Discogs rate limit reached
+        </span>
+        <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+          {remainingSec > 0 ? `Next retry in ${remainingSec}s` : 'Retrying now…'}
+        </span>
+      </div>
+      <div style={{ marginTop: 4, opacity: 0.85 }}>
+        Retry attempt {rateLimit.attempt || 1}. The search will resume automatically, so there&apos;s nothing to do and no progress is lost. Discogs allows about 60 requests per minute.
+      </div>
+      <div style={{
+        marginTop: 8,
+        width: '100%',
+        height: 4,
+        backgroundColor: darkMode ? '#333' : '#e9ecef',
+        borderRadius: 2,
+        overflow: 'hidden'
+      }}>
+        <div style={{
+          width: `${pct}%`,
+          height: '100%',
+          backgroundColor: '#f0ad4e',
+          transition: 'width 0.25s linear'
+        }} />
+      </div>
+    </div>
+  );
+}
+
 function DiscogsAuthTestPageInner() {
   const [results, setResults] = useState([]);
   const params = useSearchParams();
@@ -308,11 +389,19 @@ function DiscogsAuthTestPageInner() {
       if (savedInput) {
         setDiscogsInput(savedInput);
       }
-      if (savedId) {
-        setExtractedId(savedId);
-      }
-      if (savedType) {
-        setSelectedType(savedType);
+      // Re-detect from the saved input so the type can't be lost: older
+      // versions could overwrite the saved type with '' after a search.
+      const detected = savedInput ? detectDiscogsInput(savedInput) : null;
+      if (detected) {
+        setExtractedId(detected.id);
+        setSelectedType(detected.type);
+      } else {
+        if (savedId) {
+          setExtractedId(savedId);
+        }
+        if (savedType) {
+          setSelectedType(savedType);
+        }
       }
     } catch (err) {
       console.error('❌ Failed to load listogs data:', err);
@@ -566,8 +655,12 @@ function DiscogsAuthTestPageInner() {
         }
         
         // Save to localStorage - use saved input if available
+        // This handler is registered once, so the component's state values here
+        // are stale (initial ''/null). Read the current form state from storage.
         const savedInput = localStorage.getItem('listogs_discogs_input');
-        storeListogsData(newResults, savedInput || discogsInput, extractedId, selectedType);
+        const savedId = localStorage.getItem('listogs_extracted_id');
+        const savedType = localStorage.getItem('listogs_selected_type');
+        storeListogsData(newResults, savedInput || discogsInput, savedId || extractedId, savedType || selectedType);
         
         // Trigger auto-populate after results are updated
         setTimeout(() => {
@@ -583,6 +676,9 @@ function DiscogsAuthTestPageInner() {
 
     // Listen for status updates 
     sock.on('sessionStatus', (status) => {
+      if (status && status.rateLimit && typeof status.rateLimit.waitMs === 'number') {
+        status = { ...status, rateLimit: { ...status.rateLimit, localRetryAt: Date.now() + status.rateLimit.waitMs } };
+      }
       setSessionStatus(status); // <-- Save status to state
       if (status && status.task === 'imageZip') {
         setImageExtractionStatus(status);
@@ -748,88 +844,11 @@ function DiscogsAuthTestPageInner() {
     // Save current form state
     storeListogsData(results, value, '', null);
 
-    // Try matching URLs first
-    const artistMatch = value.match(/discogs\.com\/artist\/(\d+)/);
-    if (artistMatch && artistMatch[1]) {
-      setExtractedId(artistMatch[1]);
-      setSelectedType('artist');
-      storeListogsData(results, value, artistMatch[1], 'artist');
-      return;
-    }
-
-    const labelMatch = value.match(/discogs\.com\/label\/(\d+)/);
-    if (labelMatch && labelMatch[1]) {
-      setExtractedId(labelMatch[1]);
-      setSelectedType('label');
-      storeListogsData(results, value, labelMatch[1], 'label');
-      return;
-    }
-
-    const masterMatch = value.match(/discogs\.com\/master\/(\d+)/);
-    if (masterMatch && masterMatch[1]) {
-      setExtractedId(masterMatch[1]);
-      setSelectedType('master');
-      storeListogsData(results, value, masterMatch[1], 'master');
-      return;
-    }
-
-    const releaseMatch = value.match(/discogs\.com\/release\/(\d+)/);
-    if (releaseMatch && releaseMatch[1]) {
-      setExtractedId(releaseMatch[1]);
-      setSelectedType('release');
-      storeListogsData(results, value, releaseMatch[1], 'release');
-      return;
-    }
-
-    // Improved list URL detection: match /lists/.../<id> at end of URL
-    const listMatch = value.match(/discogs\.com\/lists\/[^\/]+\/(\d+)/);
-    if (listMatch && listMatch[1]) {
-      setExtractedId(listMatch[1]);
-      setSelectedType('list');
-      storeListogsData(results, value, listMatch[1], 'list');
-      return;
-    }
-    // Also match /lists/<id> (simple form)
-    const listMatchSimple = value.match(/discogs\.com\/lists\/(\d+)/);
-    if (listMatchSimple && listMatchSimple[1]) {
-      setExtractedId(listMatchSimple[1]);
-      setSelectedType('list');
-      storeListogsData(results, value, listMatchSimple[1], 'list');
-      return;
-    }
-
-    // Try matching bracket format
-    const bracketArtistMatch = value.match(/^\[a(\d+)\]$/);
-    if (bracketArtistMatch && bracketArtistMatch[1]) {
-      setExtractedId(bracketArtistMatch[1]);
-      setSelectedType('artist');
-      storeListogsData(results, value, bracketArtistMatch[1], 'artist');
-      return;
-    }
-
-    const bracketLabelMatch = value.match(/^\[l(\d+)\]$/);
-    if (bracketLabelMatch && bracketLabelMatch[1]) {
-      setExtractedId(bracketLabelMatch[1]);
-      setSelectedType('label');
-      storeListogsData(results, value, bracketLabelMatch[1], 'label');
-      return;
-    }
-
-    // Try matching release bracket format
-    const bracketReleaseMatch = value.match(/^\[r(\d+)\]$/);
-    if (bracketReleaseMatch && bracketReleaseMatch[1]) {
-      setExtractedId(bracketReleaseMatch[1]);
-      setSelectedType('release');
-      storeListogsData(results, value, bracketReleaseMatch[1], 'release');
-      return;
-    }
-
-    // Try matching master bracket format
-    const bracketMasterMatch = value.match(/^\[m(\d+)\]$/);
-    if (bracketMasterMatch && bracketMasterMatch[1]) {
-      setExtractedId(bracketMasterMatch[1]);
-      setSelectedType('master');
-      storeListogsData(results, value, bracketMasterMatch[1], 'master');
+    const detected = detectDiscogsInput(value);
+    if (detected) {
+      setExtractedId(detected.id);
+      setSelectedType(detected.type);
+      storeListogsData(results, value, detected.id, detected.type);
       return;
     }
 
@@ -2239,6 +2258,14 @@ function DiscogsAuthTestPageInner() {
             }
             return null;
           })()}
+          {sessionStatus?.status === 'Waiting for rate limit' && sessionStatus.rateLimit && (
+            <DiscogsRateLimitNotice
+              key={sessionStatus.rateLimit.localRetryAt}
+              rateLimit={sessionStatus.rateLimit}
+              t={t}
+              darkMode={darkMode}
+            />
+          )}
         </div>
       )}
 

@@ -464,7 +464,7 @@ app.post('/discogsAuth', async (req, res) => {
     try {
       const url = `${DISCOGS_API_URL}/artists/${artistId}`;
       console.log(`🌐 Fetching Discogs artist data from URL: ${url}`);
-      let headers = { 'User-Agent': USER_AGENT };
+      let headers = discogsApiHeaders();
 
       // If user is signed in, include OAuth header
       const discogsAuth = req.session?.discogsAuth;
@@ -525,7 +525,7 @@ app.post('/discogsSearch', async (req, res) => {
       // Emit progress log to clients
       io.emit('progressLog', `Fetching Discogs ${type} data from URL: ${url}`);
 
-      const headers = { 'User-Agent': USER_AGENT };
+      const headers = discogsApiHeaders();
 
       const discogsAuth = req.session?.discogsAuth;
       if (discogsAuth?.accessToken) {
@@ -801,7 +801,7 @@ async function makeDiscogsRequest(url, isDevMode) {
     while (url) {
       try {
         const response = await axios.get(url, {
-          headers: { 'User-Agent': USER_AGENT },
+          headers: discogsApiHeaders(),
         });
         allData = allData.concat(response.data.releases || []);
         if (isDevMode) {
@@ -833,6 +833,16 @@ async function makeDiscogsRequest(url, isDevMode) {
 const DISCOGS_API_URL = 'https://api.discogs.com';
 const USER_AGENT = 'MyDiscogsClient/1.0 +http://mydiscogsclient.org';
 const DISCOGS_REQUEST_TOKEN_URL = 'https://api.discogs.com/oauth/request_token';
+
+// Discogs now rejects unauthenticated API requests (401 "You must authenticate
+// to access this resource."), so every data request must carry app credentials.
+function discogsApiHeaders() {
+  const headers = { 'User-Agent': USER_AGENT };
+  if (discogsConsumerKey && discogsConsumerSecret) {
+    headers['Authorization'] = `Discogs key=${discogsConsumerKey}, secret=${discogsConsumerSecret}`;
+  }
+  return headers;
+}
 const DISCOGS_AUTHORIZE_URL = 'https://discogs.com/oauth/authorize';
 
 // Function to make a single Discogs API request
@@ -860,10 +870,7 @@ async function fetchDiscogsData(type, id) {
     }
 
     logger.debug(`🌐 [fetchDiscogsData] Making request to URL: ${url}`);
-    const headers = { 'User-Agent': USER_AGENT };
-    if (discogsConsumerKey && discogsConsumerSecret) {
-      headers['Authorization'] = `Discogs key=${discogsConsumerKey}, secret=${discogsConsumerSecret}`;
-    }
+    const headers = discogsApiHeaders();
     logger.debug(`📋 [fetchDiscogsData] Request headers:`, { 'User-Agent': USER_AGENT, hasAuth: !!headers['Authorization'] });
 
     const response = await axios.get(url, {
@@ -1250,7 +1257,7 @@ function getExtensionFromContentType(contentType, fallbackUri = '') {
 async function fetchVideoIds(releaseId) {
   const url = `${DISCOGS_API_URL}/releases/${releaseId}`;
   const options = {
-    headers: { 'User-Agent': USER_AGENT },
+    headers: discogsApiHeaders(),
   };
 
   try {
@@ -3624,7 +3631,7 @@ app.post('/discogs/info', async (req, res) => {
         
         // Fetch artist info
         const artistUrl = `${DISCOGS_API_URL}/artists/${id}`;
-        const headers = { 'User-Agent': USER_AGENT };
+        const headers = discogsApiHeaders();
         
         // Add OAuth if available
         const discogsAuth = req.session?.discogsAuth;
@@ -3645,7 +3652,7 @@ app.post('/discogs/info', async (req, res) => {
         
         // Fetch label info
         const labelUrl = `${DISCOGS_API_URL}/labels/${id}`;
-        const headers = { 'User-Agent': USER_AGENT };
+        const headers = discogsApiHeaders();
         
         // Add OAuth if available
         const discogsAuth = req.session?.discogsAuth;
@@ -3666,7 +3673,7 @@ app.post('/discogs/info', async (req, res) => {
 
         // Fetch master release info
         const masterUrl = `${DISCOGS_API_URL}/masters/${id}`;
-        const headers = { 'User-Agent': USER_AGENT };
+        const headers = discogsApiHeaders();
 
         // Add OAuth if available
         const discogsAuth = req.session?.discogsAuth;
@@ -3688,7 +3695,7 @@ app.post('/discogs/info', async (req, res) => {
       
       // Fetch list info
       const listUrl = `${DISCOGS_API_URL}/lists/${id}`;
-      const headers = { 'User-Agent': USER_AGENT };
+      const headers = discogsApiHeaders();
       
       // Add OAuth if available
       const discogsAuth = req.session?.discogsAuth;
@@ -3746,7 +3753,7 @@ app.post('/internal-api/discogs/info', async (req, res) => {
         
         // Fetch artist info
         const artistUrl = `${DISCOGS_API_URL}/artists/${id}`;
-        const headers = { 'User-Agent': USER_AGENT };
+        const headers = discogsApiHeaders();
         
         // Add OAuth if available
         const discogsAuth = req.session?.discogsAuth;
@@ -3767,7 +3774,7 @@ app.post('/internal-api/discogs/info', async (req, res) => {
         
         // Fetch label info
         const labelUrl = `${DISCOGS_API_URL}/labels/${id}`;
-        const headers = { 'User-Agent': USER_AGENT };
+        const headers = discogsApiHeaders();
         
         // Add OAuth if available
         const discogsAuth = req.session?.discogsAuth;
@@ -3788,7 +3795,7 @@ app.post('/internal-api/discogs/info', async (req, res) => {
 
         // Fetch master release info
         const masterUrl = `${DISCOGS_API_URL}/masters/${id}`;
-        const headers = { 'User-Agent': USER_AGENT };
+        const headers = discogsApiHeaders();
 
         // Add OAuth if available
         const discogsAuth = req.session?.discogsAuth;
@@ -3810,7 +3817,7 @@ app.post('/internal-api/discogs/info', async (req, res) => {
       
       // Fetch list info
       const listUrl = `${DISCOGS_API_URL}/lists/${id}`;
-      const headers = { 'User-Agent': USER_AGENT };
+      const headers = discogsApiHeaders();
       
       // Add OAuth if available
       const discogsAuth = req.session?.discogsAuth;
@@ -4262,7 +4269,7 @@ app.post('/getDiscogsImgs', async (req, res) => {
     console.log(`🔍 [Discogs API Request] Route: /labels, ID: ${labelId}, URL: ${labelUrl}`);
 
     const labelResponse = await axios.get(labelUrl, {
-      headers: { 'User-Agent': USER_AGENT },
+      headers: discogsApiHeaders(),
     });
 
     const { releases_url } = labelResponse.data;
@@ -4276,7 +4283,7 @@ app.post('/getDiscogsImgs', async (req, res) => {
     if (!enablePagination) {
       console.log('🛠 Pagination disabled. Returning first request in full with first release details.');
       const firstResponse = await axios.get(releases_url, {
-        headers: { 'User-Agent': USER_AGENT },
+        headers: discogsApiHeaders(),
       });
       console.log(`✅ 1/1 Fetched first page with ${firstResponse.data.releases?.length || 0} releases from ${releases_url}`);
 
@@ -4289,7 +4296,7 @@ app.post('/getDiscogsImgs', async (req, res) => {
         try {
           console.log(`🔍 Fetching first release details for ID: ${firstReleaseId}`);
           const firstReleaseResponse = await axios.get(`${DISCOGS_API_URL}/releases/${firstReleaseId}`, {
-            headers: { 'User-Agent': USER_AGENT },
+            headers: discogsApiHeaders(),
           });
           item_release = firstReleaseResponse.data;
 
@@ -4332,7 +4339,7 @@ app.post('/getDiscogsImgs', async (req, res) => {
     while (url) {
       try {
         const releasesResponse = await axios.get(url, {
-          headers: { 'User-Agent': USER_AGENT },
+          headers: discogsApiHeaders(),
         });
 
         const { pagination, releases } = releasesResponse.data;
@@ -4369,7 +4376,7 @@ app.post('/getDiscogsImgs', async (req, res) => {
     for (const release of allReleases) {
       try {
         const releaseResponse = await axios.get(release.resource_url, {
-          headers: { 'User-Agent': USER_AGENT },
+          headers: discogsApiHeaders(),
         });
         releases_info.push(releaseResponse.data);
 
@@ -4664,22 +4671,9 @@ function sendStatusToSession(status, socketId) {
 
 // Make discogs api request with pagination
 async function newDiscogsAPIRequest(discogsURL, oauthToken, socketId, cancelled = false) {
-  const headers = {
-    'User-Agent': USER_AGENT
-  };
-
-  if (oauthToken) {
-    const oauth_nonce = crypto.randomBytes(16).toString('hex');
-    const oauth_timestamp = Math.floor(Date.now() / 1000);
-    const oauth_signature = `${discogsConsumerSecret}&`;
-    headers['Authorization'] =
-      `OAuth oauth_consumer_key="${discogsConsumerKey}",` +
-      ` oauth_token="${oauthToken}",` +
-      ` oauth_signature_method="PLAINTEXT",` +
-      ` oauth_signature="${oauth_signature}",` +
-      ` oauth_timestamp="${oauth_timestamp}",` +
-      ` oauth_nonce="${oauth_nonce}"`;
-  }
+  // App key/secret auth. The previous OAuth header used the request token from
+  // the callback URL without its token secret, which Discogs rejects with 401.
+  const headers = discogsApiHeaders();
 
   let retryCount = 0;
   let rateLimitStart = null;
@@ -4729,6 +4723,9 @@ async function newDiscogsAPIRequest(discogsURL, oauthToken, socketId, cancelled 
         if (socketRateLimitState.has(socketId)) {
           socketRateLimitState.set(socketId, { retry: 0 });
         }
+        // Clear the UI's rate-limit countdown (no progress field: the UI keeps
+        // showing its last known progress until the caller sends a fresh one).
+        sendStatusToSession({ status: "In progress", rateLimit: null }, socketId);
       }
       // If paginated, collect all releases/items
       if (response.data && Array.isArray(response.data.releases)) {
@@ -4770,8 +4767,15 @@ async function newDiscogsAPIRequest(discogsURL, oauthToken, socketId, cancelled 
 
         retryCount = rateState.retry;
         if (rateLimitStart === null) rateLimitStart = Date.now();
-        const waitTime = Math.min(2000 * Math.pow(2, rateState.retry - 1), 32000); // Cap at 32 seconds
-        const logMsg = `⏳ Rate limit hit. Attempt ${rateState.retry}. Waiting ${waitTime / 1000} seconds...`;
+        // Prefer Discogs' Retry-After (seconds) when sent; otherwise exponential
+        // backoff 2s, 4s, 8s ... capped at 60s (Discogs uses a 60s moving window).
+        // 429s are always retried — the job never gives up on a rate limit.
+        const retryAfterSec = Number(err.response?.headers?.['retry-after']);
+        const waitTime = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(retryAfterSec * 1000, 120000)
+          : Math.min(2000 * Math.pow(2, rateState.retry - 1), 60000);
+        const retryAt = Date.now() + waitTime;
+        const logMsg = `⏳ Discogs rate limit hit (attempt ${rateState.retry}). Auto-retrying in ${Math.round(waitTime / 1000)}s...`;
         console.warn(logMsg);
         sendLogMessageToSession(logMsg, socketId);
 
@@ -4783,11 +4787,10 @@ async function newDiscogsAPIRequest(discogsURL, oauthToken, socketId, cancelled 
         
         sendStatusToSession({
           status: "Waiting for rate limit",
-          progress: { 
-            currentIndex: displayPageCount, 
-            total: displayTotalPages 
-          }
-          
+          rateLimit: { attempt: rateState.retry, waitMs: waitTime, retryAt },
+          // Only report page progress while paginating; for single-release
+          // requests omit it so the UI keeps its release-level progress bar.
+          ...(displayTotalPages > 0 ? { progress: { currentIndex: displayPageCount, total: displayTotalPages } } : {})
         }, socketId);
 
         if (typeof io !== "undefined") io.emit('progressLog', logMsg);
@@ -5310,9 +5313,7 @@ async function getAllListVideos(discogsId, oauthToken, oauthVerifier, socketId) 
   try {
     // Fetch the list data from Discogs API
     const listUrl = `https://api.discogs.com/lists/${discogsId}`;
-    const headers = { 'User-Agent': USER_AGENT };
-    const response = await axios.get(listUrl, { headers });
-    const listData = response.data;
+    const listData = await newDiscogsAPIRequest(listUrl, oauthToken, socketId);
 
     if (!listData.items || !Array.isArray(listData.items)) {
       sendLogMessageToSession(`No items found in list ${discogsId}`, socketId);
@@ -5333,8 +5334,8 @@ async function getAllListVideos(discogsId, oauthToken, oauthVerifier, socketId) 
         // Fetch release data
         try {
           const releaseUrl = `https://api.discogs.com/releases/${item.id}`;
-          const releaseRes = await axios.get(releaseUrl, { headers });
-          const releaseData = releaseRes.data;
+          // Retries 429s until Discogs lets the request through.
+          const releaseData = (await newDiscogsAPIRequest(releaseUrl, oauthToken, socketId)) || {};
 
           // If release has videos, process them
           if (releaseData.videos && Array.isArray(releaseData.videos) && releaseData.videos.length > 0) {
@@ -5554,7 +5555,7 @@ app.post('/listogs/discogs/list-images', async (req, res) => {
       return res.status(400).json({ error: 'Socket not connected' });
     }
 
-    const headers = { 'User-Agent': USER_AGENT };
+    const headers = discogsApiHeaders();
     const listUrl = `https://api.discogs.com/lists/${listId}`;
 
     sendStatusToSession({
