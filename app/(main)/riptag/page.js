@@ -10248,13 +10248,19 @@ function TrackClipPanel({ track, range, onChange, onReset }) {
     // With an unreadable duration there is nothing sane to clamp against —
     // clamping to 0 is what made every typed start time snap back to 0:00.
     const limit = durKnown ? fullDur : Infinity;
-    const ns = Math.max(0, Math.min(limit, newStart));
-    const ne = Math.max(ns, Math.min(limit, newEnd));
-    // Start at or past End would leave nothing to play. Put the fields back
-    // rather than storing a clip that takes up 0 seconds of the video.
-    if (durKnown && ne - ns < MIN_CLIP_SEC) {
-      setStartText(formatClock(start)); setEndText(formatClock(end));
-      return;
+    let ns = Math.max(0, Math.min(limit, newStart));
+    let ne = Math.max(ns, Math.min(limit, newEnd));
+    if (durKnown && newEnd - ns < MIN_CLIP_SEC) {
+      // The edge being edited crossed the other one, e.g. Start moved past End
+      // on the way to a later clip. Keep the edit and open up the other side.
+      if (newStart !== start) ne = fullDur;
+      else { ns = 0; ne = Math.max(0, Math.min(limit, newEnd)); }
+      // Still nothing to play (End at 0:00, Start at the very end): put the
+      // fields back rather than storing a 0-second clip.
+      if (ne - ns < MIN_CLIP_SEC) {
+        setStartText(formatClock(start)); setEndText(formatClock(end));
+        return;
+      }
     }
     setStart(ns); setEnd(ne);
     setStartText(formatClock(ns)); setEndText(formatClock(ne));
