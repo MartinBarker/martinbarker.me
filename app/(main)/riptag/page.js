@@ -36,6 +36,7 @@ import { layoutBoundaryHandles, maxBoundaryLanes, BOUNDARY_LANE_STEP, BOUNDARY_P
 import { findCountedSplits, parseTrackDuration } from "./silenceSplit";
 import { computeAudioPeaks } from "./audioPeaks";
 import { readAudioHeader, unsupportedAudioReason, probeAudioDuration, resolveClipRange, MIN_CLIP_SEC } from "./audioInfo";
+import { convertToWav } from "./audioConvert";
 import {
   BG_BLUR_MAX, clampBgBlur, bgBlurFilter,
   BG_DRIFT_ZOOM, BG_DRIFT_AMOUNT, BG_DRIFT_PERIOD,
@@ -972,6 +973,8 @@ export default function RipTagPage() {
   const directFileInputRef = useRef(null);
   const [directDropDragOver, setDirectDropDragOver] = useState(false);
   const [audioLoadingStatus, setAudioLoadingStatus] = useState(null); // {loaded, total, current}
+  const [audioConversions, setAudioConversions] = useState(() => new Map()); // File -> 0–1, while it is being converted
+  const convertingAudio = audioConversions.size > 0;
   const [aspectDropdownOpen, setAspectDropdownOpen] = useState(false);
   const aspectDropdownRef = useRef(null);
   const audioDragRef = useRef(null);
@@ -1194,6 +1197,9 @@ export default function RipTagPage() {
     // produced twenty-odd identical errors a minute and did nothing useful, so
     // it gives up after a few and says so once.
     if (saveFailuresRef.current >= SAVE_FAILURE_LIMIT) return;
+    // The originals are about to be replaced, and they can be a gigabyte.
+    // Saving now would write them out only to overwrite them seconds later.
+    if (convertingAudio) return;
     const t = setTimeout(() => { if (!hydratingRef.current) saveActiveProject(); }, 2500);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1211,17 +1217,17 @@ export default function RipTagPage() {
       videoOutputName, ytUploadData, ytTitleVariation, ytTimestampFormat,
       ytTimestampSeparator, ytIncludeTrackNums, ytDescSuffix, ytTitleSuggestions,
       autoUploadYt, autoMatchImageRes, renderScale, batchSettings, trackTextOverrides,
-      exportedTracks, videoImages, droppedAudioFiles]);
+      exportedTracks, videoImages, droppedAudioFiles, convertingAudio]);
 
-  // Persist in-flight work when the tab goes away.
+  // Persist in-flight work when the tab goes away. Goes through a ref because
+  // the listener outlives the render that added it: calling that render's own
+  // saveActiveProject saved the project as it was then, which was empty.
+  const saveOnHideRef = useRef(null);
   useEffect(() => {
     if (!mounted) return;
-    const onHide = () => { if (!hydratingRef.current) saveActiveProject(); };
+    const onHide = () => { if (document.visibilityState === "hidden") saveOnHideRef.current?.(); };
     document.addEventListener("visibilitychange", onHide);
     return () => document.removeEventListener("visibilitychange", onHide);
-    // `saveActiveProject` is declared further down the component body, so it
-    // can't appear in this dependency array without tripping its TDZ at render.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mounted]);
 
   // Save progress to localStorage whenever key state changes
@@ -2939,14 +2945,25 @@ export default function RipTagPage() {
     if (!audioFile || tracks.length === 0) return;
     const tracksToExport = tracks.filter(t => selectedTracks.has(t.id));
     if (tracksToExport.length === 0) { setMessage("No tracks selected for export"); return; }
-    const inputIssue = unsupportedAudioReason(await readAudioHeader(audioFile));
-    if (inputIssue) { setMessage(`Can't export “${audioFile.name}”: ${inputIssue}.`); return; }
     setIsExporting(true); cancelRef.current = false;
     exportedTracks.forEach(t => URL.revokeObjectURL(t.url)); setExportedTracks([]);
+    // Cancelling swaps the FFmpeg instance. A conversion can outlast the export
+    // that asked for it, so this is how that export knows it is no longer wanted.
+    const startedWith = ffmpegRef.current;
+    const cancelled = () => ffmpegRef.current !== startedWith;
     try {
+      let source = audioFile;
+      if (unsupportedAudioReason(await readAudioHeader(audioFile))) {
+        const note = (p) => {
+          if (!cancelled()) setMessage(`Converting “${audioFile.name}” to 24-bit WAV so it can be exported… ${Math.floor(p * 100)}%`);
+        };
+        note(0);
+        source = await convertToWav(audioFile, note);
+        if (cancelled()) return;
+      }
       if (!loaded) { setMessage("Loading FFmpeg.wasm…"); await loadFFmpeg(); }
       const ff = ffmpegRef.current;
-      await ff.writeFile("input", await fetchFile(audioFile));
+      await ff.writeFile("input", await fetchFile(source));
       // Write album art image if embedding in FLAC
       const hasEmbedArt = outputFormat === "flac" && embedArtFile;
       // JPEG and PNG go into the FLAC picture block as-is; anything else
@@ -2994,8 +3011,8 @@ export default function RipTagPage() {
       if (hasEmbedArt) { try { await ff.deleteFile("cover.jpg"); } catch {} }
       setExportedTracks(exported);
       if (!cancelRef.current) { setMessage(`Exported ${exported.length} tracks`); saveProject(exported); }
-    } catch (err) { if (!cancelRef.current) setMessage("Export error: " + err.message); }
-    finally { setIsExporting(false); setExportProgress(null); setProgress(null); }
+    } catch (err) { if (!cancelRef.current && !cancelled()) setMessage("Export error: " + err.message); }
+    finally { if (!cancelled()) { setIsExporting(false); setExportProgress(null); setProgress(null); } }
   };
 
   const cancelExport = () => {
@@ -3328,12 +3345,40 @@ export default function RipTagPage() {
     setImageLoadingStatus(null);
   };
 
+  // Swaps a file FFmpeg can't decode for a converted copy, in every row that
+  // uses it. Rows are matched by file, so one that was removed, or belongs to a
+  // project that has since been closed, is simply not there to update.
+  const convertTrackAudio = async (file) => {
+    const showProgress = (p) => setAudioConversions(prev => {
+      const next = new Map(prev);
+      if (p == null) next.delete(file); else next.set(file, p);
+      return next;
+    });
+    showProgress(0);
+    try {
+      let shown = 0;
+      const wav = await convertToWav(file, (p) => {
+        if (p - shown >= 0.01) { shown = p; showProgress(p); }
+      });
+      const { duration } = await readAudioHeader(wav);
+      const url = URL.createObjectURL(wav);
+      setExportedTracks(prev => prev.some(t => t.file === file)
+        ? prev.map(t => t.file === file
+          ? { ...t, file: wav, url, name: wav.name, size: wav.size, start: 0, end: duration, issue: "" }
+          : t)
+        : prev);
+    } catch (e) {
+      setMessage(`Couldn't convert “${file.name}”: ${e?.message || e}.`);
+    } finally {
+      showProgress(null);
+    }
+  };
+
   // Add audio files directly as "exported tracks" for video render (bypass steps 1-4)
   const addDirectAudioFiles = async (files) => {
     const audioFiles = Array.from(files || []).filter(f => f?.type?.startsWith("audio/"));
     if (!audioFiles.length) return;
     setAudioLoadingStatus({ loaded: 0, total: audioFiles.length, current: audioFiles[0].name });
-    const problems = [];
     for (let i = 0; i < audioFiles.length; i++) {
       const f = audioFiles[i];
       setAudioLoadingStatus({ loaded: i, total: audioFiles.length, current: f.name });
@@ -3348,9 +3393,8 @@ export default function RipTagPage() {
       const header = await readAudioHeader(f);
       if (!dur) dur = await probeAudioDuration(url, header);
       const issue = unsupportedAudioReason(header);
-      if (issue) problems.push(`Can't use “${f.name}”: ${issue}.`);
-      else if (!dur) console.warn("[riptag] no duration from the file header", f.name, f.type, f.size);
-      if (!dur) {
+      if (!dur && !issue) console.warn("[riptag] no duration from the file header", f.name, f.type, f.size);
+      if (!dur && !issue) {
         try {
           const ctx = new (window.AudioContext || window.webkitAudioContext)();
           const buf = await f.slice().arrayBuffer();
@@ -3362,9 +3406,10 @@ export default function RipTagPage() {
       const title = f.name.replace(/\.[^.]+$/, "");
       // Add each track immediately so it appears in the table as it loads
       setExportedTracks(prev => [...prev, { uid: newAssetUid(), title, name: f.name, size: f.size, start: 0, end: dur, url, file: f, issue }]);
+      // Not awaited: the row is usable for everything but rendering meanwhile.
+      if (issue) convertTrackAudio(f);
     }
     setAudioLoadingStatus(null);
-    if (problems.length) setMessage(problems.join(" "));
   };
 
   // Handle drop of mixed audio + image files in step 5
@@ -4427,7 +4472,10 @@ export default function RipTagPage() {
   // take up 0 seconds of the timeline and be cut from the video without a word.
   const audioBlocker = (audios) => {
     const bad = audios.find(a => a.issue);
-    if (bad) return `Can't render “${bad.title || bad.name}”: ${bad.issue}.`;
+    if (bad && audioConversions.has(bad.file)) {
+      return `“${bad.title || bad.name}” is still being converted. Render again when it's done.`;
+    }
+    if (bad) return `Can't render “${bad.title || bad.name}”: ${bad.issue}. Press Convert on its row first.`;
     const empty = audios.find(a => !(a.end - a.start > 0));
     if (empty) return `Can't render “${empty.title || empty.name}” — its length couldn't be read, so it would take up 0 seconds. `
       + "Open the row's clip controls (▸) and type an end time, or remove the row.";
@@ -5131,6 +5179,9 @@ export default function RipTagPage() {
         const p = prevBySlot.get(key);
         return !!p && !!uid && p.uid === uid;
       };
+      // Converting a track keeps its uid, which its clip range is tied to, but
+      // replaces its audio.
+      const sameTrack = (key, t) => sameUid(key, t.uid) && prevBySlot.get(key).name === t.name;
 
       const audioFiles = [];
       for (let i = 0; i < droppedAudioFiles_.length; i++) {
@@ -5147,7 +5198,7 @@ export default function RipTagPage() {
         const t = exportedTracks_[i];
         const key = blobKey(id, "track", i);
         liveKeys.add(key);
-        if (sameUid(key, t.uid)) {
+        if (sameTrack(key, t)) {
           bytes.tracks += t.size || 0;
           exported.push({ key, uid: t.uid, copyOf: t.copyOf, name: t.name, title: t.title, index: t.index, size: t.size, start: t.start, end: t.end });
           continue;
@@ -5238,6 +5289,9 @@ export default function RipTagPage() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [droppedAudioFiles, exportedTracks, videoImages, projectName, audioFile, tracks, batchVideos, refreshProjects]);
+
+  // While audio is converting, the autosave that follows it covers this.
+  saveOnHideRef.current = () => { if (!hydratingRef.current && !convertingAudio) saveActiveProject(); };
 
   // Rebuilds live state (Files, object URLs, decoded waveform) from a record.
   const hydrateProject = async (rec) => {
@@ -7831,7 +7885,10 @@ export default function RipTagPage() {
                                   {range.isClipped && <span className={styles.clipBadge} title={`Clipped to ${formatTime(range.clipStart)} – ${formatTime(range.clipEnd)}`}> · clip</span>}
                                 </td>
                                 <td>
-                                  {t.issue && <span className={styles.durUnknown} title={`Can't be rendered: ${t.issue}.`}>⚠ unsupported · </span>}
+                                  {t.issue && (audioConversions.has(t.file)
+                                    ? <span className={styles.durUnknown} title={`Being converted to 24-bit WAV: ${t.issue}.`}>converting {Math.floor(audioConversions.get(t.file) * 100)}% · </span>
+                                    : <button type="button" className={styles.convertBtn} title={`Convert to 24-bit WAV so it can be rendered: ${t.issue}.`}
+                                        onClick={e => { e.stopPropagation(); convertTrackAudio(t.file); }}>⚠ Convert</button>)}
                                   {!range.durKnown
                                     ? <span className={styles.durUnknown} title="Couldn't read this file's length from its header. Type a start and end time to clip it anyway.">unknown</span>
                                     : range.isClipped ? `${formatTime(range.clipDur)} / ${formatTime(range.fullDur)}` : formatTime(range.fullDur)}

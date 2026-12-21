@@ -3238,6 +3238,17 @@
   border-bottom: 1px dotted #b7791f;
   cursor: help;
 }
+.convertBtn {
+  margin-right: 6px;
+  padding: 2px 8px;
+  border: 1px solid #b7791f;
+  border-radius: 4px;
+  background: transparent;
+  color: #b7791f;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+.convertBtn:hover { background: rgba(183, 121, 31, 0.12); }
 .clipControlsRow {
   display: flex;
   flex-wrap: wrap;
@@ -3304,6 +3315,7 @@
 :global(.darkContent) .clipWaveWrapIdle { background: #202033; }
 :global(.darkContent) .clipWaveToggle { color: #cbd5e0; }
 :global(.darkContent) .clipWaveToggleHint { color: #718096; }
+:global(.darkContent) .convertBtn { color: #ecc94b; border-color: #ecc94b; }
 :global(.darkContent) .durUnknown { color: #ecc94b; border-bottom-color: #ecc94b; }
 :global(.darkContent) .clipWaveStatus { color: #a0aec0; }
 
