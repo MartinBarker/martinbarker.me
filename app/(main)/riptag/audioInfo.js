@@ -85,8 +85,7 @@ export async function readAudioHeader(blob) {
 // used to produce a full-length video with a silent audio track.
 export function unsupportedAudioReason(info) {
   return info?.format === "flac" && info.bitsPerSample > 24
-    ? `it is a ${info.bitsPerSample}-bit FLAC, which the in-browser FFmpeg can't decode. `
-      + "Re-save it as 24-bit FLAC or as WAV and add it again"
+    ? `it is a ${info.bitsPerSample}-bit FLAC, which the in-browser FFmpeg can't decode`
     : "";
 }
 
