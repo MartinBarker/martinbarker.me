@@ -35,6 +35,7 @@ import * as renderQueue from "./renderQueue";
 import { layoutBoundaryHandles, maxBoundaryLanes, BOUNDARY_LANE_STEP, BOUNDARY_PLAY_OFFSET, BOUNDARY_TOUCH_MIN_GAP } from "./boundaryLayout";
 import { findCountedSplits, parseTrackDuration } from "./silenceSplit";
 import { computeAudioPeaks } from "./audioPeaks";
+import { readAudioHeader, unsupportedAudioReason, probeAudioDuration, resolveClipRange, MIN_CLIP_SEC } from "./audioInfo";
 import {
   BG_BLUR_MAX, clampBgBlur, bgBlurFilter,
   BG_DRIFT_ZOOM, BG_DRIFT_AMOUNT, BG_DRIFT_PERIOD,
@@ -70,26 +71,6 @@ function parseClock(str) {
   let sec = 0;
   for (const p of parts) sec = sec * 60 + (parseFloat(p) || 0);
   return Math.max(0, sec);
-}
-
-// Duration from the container header via an <audio> metadata read. Decoding a
-// file just to measure it costs ~6 GB of RAM for a multi-hour rip and throws,
-// which used to leave the track recorded as 0 seconds long.
-function probeAudioDuration(url) {
-  return new Promise((resolve) => {
-    const a = new Audio();
-    let settled = false;
-    const done = (v) => {
-      if (settled) return;
-      settled = true;
-      a.removeAttribute("src");
-      resolve(Number.isFinite(v) && v > 0 ? v : 0);
-    };
-    a.addEventListener("loadedmetadata", () => done(a.duration));
-    a.addEventListener("error", () => done(0));
-    a.preload = "metadata";
-    a.src = url;
-  });
 }
 
 function formatBytes(b) {
@@ -1608,14 +1589,17 @@ export default function RipTagPage() {
       step === 5 &&
       exportedTracks.length === 0 &&
       droppedAudioFiles.length > 0 &&
-      !audioLoadingStatus
+      !audioLoadingStatus &&
+      // While a project is opening, its tracks are still being read back;
+      // importing the raw files now would add them as extra rows.
+      projectBusy !== "loading"
     ) {
       addDirectAudioFiles(droppedAudioFiles);
     }
     // addDirectAudioFiles is a stable inline function — intentionally omitted
     // from deps to avoid retriggering when unrelated state changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step, exportedTracks.length, droppedAudioFiles, audioLoadingStatus]);
+  }, [step, exportedTracks.length, droppedAudioFiles, audioLoadingStatus, projectBusy]);
 
   // Auto-select all exported tracks when entering step 5 and sync order
   useEffect(() => {
@@ -2955,6 +2939,8 @@ export default function RipTagPage() {
     if (!audioFile || tracks.length === 0) return;
     const tracksToExport = tracks.filter(t => selectedTracks.has(t.id));
     if (tracksToExport.length === 0) { setMessage("No tracks selected for export"); return; }
+    const inputIssue = unsupportedAudioReason(await readAudioHeader(audioFile));
+    if (inputIssue) { setMessage(`Can't export “${audioFile.name}”: ${inputIssue}.`); return; }
     setIsExporting(true); cancelRef.current = false;
     exportedTracks.forEach(t => URL.revokeObjectURL(t.url)); setExportedTracks([]);
     try {
@@ -3347,6 +3333,7 @@ export default function RipTagPage() {
     const audioFiles = Array.from(files || []).filter(f => f?.type?.startsWith("audio/"));
     if (!audioFiles.length) return;
     setAudioLoadingStatus({ loaded: 0, total: audioFiles.length, current: audioFiles[0].name });
+    const problems = [];
     for (let i = 0; i < audioFiles.length; i++) {
       const f = audioFiles[i];
       setAudioLoadingStatus({ loaded: i, total: audioFiles.length, current: f.name });
@@ -3358,7 +3345,11 @@ export default function RipTagPage() {
       // Header read first: instant, and the only thing that works on a
       // multi-hour file. Decoding is the last resort, for containers whose
       // header carries no duration.
-      if (!dur) dur = await probeAudioDuration(url);
+      const header = await readAudioHeader(f);
+      if (!dur) dur = await probeAudioDuration(url, header);
+      const issue = unsupportedAudioReason(header);
+      if (issue) problems.push(`Can't use “${f.name}”: ${issue}.`);
+      else if (!dur) console.warn("[riptag] no duration from the file header", f.name, f.type, f.size);
       if (!dur) {
         try {
           const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -3370,9 +3361,10 @@ export default function RipTagPage() {
       }
       const title = f.name.replace(/\.[^.]+$/, "");
       // Add each track immediately so it appears in the table as it loads
-      setExportedTracks(prev => [...prev, { uid: newAssetUid(), title, name: f.name, size: f.size, start: 0, end: dur, url, file: f }]);
+      setExportedTracks(prev => [...prev, { uid: newAssetUid(), title, name: f.name, size: f.size, start: 0, end: dur, url, file: f, issue }]);
     }
     setAudioLoadingStatus(null);
+    if (problems.length) setMessage(problems.join(" "));
   };
 
   // Handle drop of mixed audio + image files in step 5
@@ -3618,8 +3610,9 @@ export default function RipTagPage() {
     const src = exportedTracks[trackIdx];
     if (!src) return;
     const newIdx = exportedTracks.length;
+    const newUid = newAssetUid();
     skipAudioAutoSelectRef.current = true;
-    setExportedTracks(prev => [...prev, { ...prev[trackIdx], uid: newAssetUid(), copyOf: prev[trackIdx].uid }]);
+    setExportedTracks(prev => [...prev, { ...prev[trackIdx], uid: newUid, copyOf: prev[trackIdx].uid }]);
     setVideoAudioOrder(prev => {
       const base = prev.length === exportedTracks.length ? prev : exportedTracks.map((_, i) => i);
       const next = [...base];
@@ -3631,7 +3624,7 @@ export default function RipTagPage() {
     // Carry the source row's per-track settings over, so the copy starts as an
     // exact duplicate and the user only edits what should differ.
     const range = getTrackClipRange(trackIdx);
-    if (range?.isClipped) setTrackClips(prev => ({ ...prev, [newIdx]: { start: range.clipStart, end: range.clipEnd } }));
+    if (range?.isClipped) setTrackClips(prev => ({ ...prev, [newIdx]: { start: range.clipStart, end: range.clipEnd, uid: newUid } }));
     setTrackImageAssign(prev => (prev[trackIdx] ? { ...prev, [newIdx]: prev[trackIdx] } : prev));
     setTrackTextOverrides(prev => (prev[trackIdx] ? { ...prev, [newIdx]: { ...prev[trackIdx] } } : prev));
     setMessage(`Copied “${src.title || src.name}” — set a different clip range on the copy to render it as its own video.`);
@@ -3682,16 +3675,7 @@ export default function RipTagPage() {
   const getTrackClipRange = (trackIdx) => {
     const t = exportedTracks[trackIdx];
     if (!t) return null;
-    const fullDur = t.end - t.start;
-    // A file whose length couldn't be read is recorded as 0 seconds. Clamping
-    // against that would snap every clip value the user types back to zero, so
-    // an unknown length means "no upper bound" instead.
-    const known = Number.isFinite(fullDur) && fullDur > 0;
-    const limit = known ? fullDur : Infinity;
-    const c = trackClips[trackIdx];
-    const cs = c?.start != null ? Math.max(0, Math.min(limit, c.start)) : 0;
-    const ce = c?.end != null ? Math.max(cs, Math.min(limit, c.end)) : Math.max(cs, fullDur);
-    return { fullDur, durKnown: known, clipStart: cs, clipEnd: ce, clipDur: ce - cs, isClipped: cs > 0 || ce < fullDur };
+    return resolveClipRange(t, trackClips[trackIdx]);
   };
 
   const getOrderedAudios = () => {
@@ -4439,6 +4423,17 @@ export default function RipTagPage() {
       + "or over its storage quota. Free some space, then re-export the tracks in Step 4.");
   };
 
+  // Why these tracks can't be rendered, or "". A track of unknown length would
+  // take up 0 seconds of the timeline and be cut from the video without a word.
+  const audioBlocker = (audios) => {
+    const bad = audios.find(a => a.issue);
+    if (bad) return `Can't render “${bad.title || bad.name}”: ${bad.issue}.`;
+    const empty = audios.find(a => !(a.end - a.start > 0));
+    if (empty) return `Can't render “${empty.title || empty.name}” — its length couldn't be read, so it would take up 0 seconds. `
+      + "Open the row's clip controls (▸) and type an end time, or remove the row.";
+    return "";
+  };
+
   // Reads each track's bytes. Deferred to the moment a job starts so a queued
   // render doesn't pin hundreds of megabytes of audio while it waits its turn.
   const resolveSpecAudios = (audios) => Promise.all(
@@ -4475,8 +4470,17 @@ export default function RipTagPage() {
       // of losing the whole render.
       const GRAPH_ERROR = /(Error initializing filter|Error initializing complex filters|No such filter|Option '[^']*' not found|Error applying options to the filter|Invalid chars found in filter|Unable to parse graph)/i;
       const graphState = { error: "" };
+      // How much audio the last pass encoded, from its closing summary.
+      const audioOut = { kb: null, noFrames: false };
+      // While set, log lines belong to the decode check below and must not
+      // drive the progress bar or the out-of-memory detection.
+      let checkLines = null;
       ffV.on("log", ({ message: msg }) => {
+        if (checkLines) { checkLines.push(msg); return; }
         appendVideoLog(msg);
+        const audioKb = msg.match(/\baudio:(\d+)kB/);
+        if (audioKb) audioOut.kb = parseInt(audioKb[1]);
+        if (/\[aac @ [^\]]+\] Qavg: -?nan/i.test(msg)) audioOut.noFrames = true;
         if (/Lsize=\s*\d+/.test(msg)) oomState.encodeCompleted = true;
         if (!graphState.error && GRAPH_ERROR.test(msg)) graphState.error = msg.trim();
         if (!oomState.detected && HARD_OOM.test(msg)) {
@@ -4506,6 +4510,11 @@ export default function RipTagPage() {
       await ffV.load(await loadFFmpegCore());
       timer.stage("ffmpeg core loaded");
 
+      for (const t of selectedAudioList) {
+        const issue = unsupportedAudioReason(await readAudioHeader(t.blob));
+        if (issue) throw new Error(`Can't render “${t.title || t.name}”: ${issue}.`);
+      }
+
       appendVideoLog(`Writing ${selectedAudioList.length} audio + ${selectedImageList.length} image file(s)…`);
 
       // Write audio files — use sanitized names for ffmpeg VFS
@@ -4519,6 +4528,24 @@ export default function RipTagPage() {
       }
       timer.stage(`wrote ${selectedAudioList.length} audio file(s) — `
         + `${(selectedAudioList.reduce((sum, t) => sum + (t.blob?.size || 0), 0) / 1048576).toFixed(1)} MB`);
+
+      // Decode the first second of every track before committing to the encode.
+      // FFmpeg can fail to decode a file without reporting an error or a bad
+      // exit code, which otherwise only shows up as a silent video at the end.
+      for (let i = 0; i < audioVfsNames.length; i++) {
+        checkLines = [];
+        await ffV.exec(["-t", "1", "-i", audioVfsNames[i], "-map", "0:a:0",
+          "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le", "-f", "null", "-"]);
+        const lines = checkLines;
+        checkLines = null;
+        const decodedKb = parseInt(lines.join("\n").match(/\baudio:(\d+)kB/)?.[1] || "0");
+        if (decodedKb > 0) continue;
+        lines.forEach(l => appendVideoLog(l));
+        const t = selectedAudioList[i];
+        throw new Error(`No audio could be decoded from “${t.title || t.name}”, so the video would have been silent. `
+          + "Re-save it as 24-bit FLAC or WAV and add it again.");
+      }
+      timer.stage(`checked that ${audioVfsNames.length} audio file(s) decode`);
 
       const w = spec.w, h = spec.h;
 
@@ -4767,6 +4794,7 @@ export default function RipTagPage() {
 
       const runPass = async (buildArgs, what) => {
         graphState.error = "";
+        audioOut.kb = null; audioOut.noFrames = false;
         let args = buildArgs();
         timer.beginPass(what, prog.dur, passShape(args));
         let code = await ffV.exec(args);
@@ -4897,6 +4925,11 @@ export default function RipTagPage() {
         throw err;
       }
 
+      if (audioOut.kb === 0 && audioOut.noFrames) {
+        throw new Error("The video was encoded without any sound, so it was discarded. "
+          + "Check each track's clip range, or re-save the audio as 24-bit FLAC or WAV.");
+      }
+
       // Try to read the output file. If encoding finished (Lsize= seen), trust it even if a
       // late Aborted() fired during ffmpeg's shutdown. If the read fails or the file is empty,
       // surface an OOM/render error.
@@ -4955,6 +4988,8 @@ export default function RipTagPage() {
       // Runs on the failure paths too — a render that OOMs halfway is exactly
       // the one whose timing you want to read.
       timer.summary();
+      // The worker holds a full copy of the audio; nothing needs it after this.
+      try { ffV?.terminate(); } catch {}
     }
   };
 
@@ -5257,13 +5292,17 @@ export default function RipTagPage() {
         // seconds long whenever the decode-to-measure step ran out of memory.
         // Re-read the header so an already-saved long rip repairs itself.
         let { start, end } = t;
+        const header = await readAudioHeader(blob);
         if (!(end - start > 0)) {
-          const probed = await probeAudioDuration(url);
+          const probed = await probeAudioDuration(url, header);
           if (probed > 0) { start = 0; end = probed; }
         }
-        tracksOut.push({ uid: t.uid || newAssetUid(), copyOf: t.copyOf, index: t.index, name: t.name, title: t.title, size: blob.size, start, end, url, file });
+        tracksOut.push({ uid: t.uid || newAssetUid(), copyOf: t.copyOf, index: t.index, name: t.name, title: t.title, size: blob.size, start, end, url, file, issue: unsupportedAudioReason(header) });
       }
       setExportedTracks(tracksOut);
+      // Nothing came back, so any saved clip belongs to a file that's gone.
+      // Left in place it would be applied to the next file dropped in.
+      if (!tracksOut.length) setTrackClips({});
 
       const imgsOut = [];
       for (const im of rec.images || []) {
@@ -5471,6 +5510,8 @@ export default function RipTagPage() {
     // and its progress bar — exist the instant the button is pressed. Reading
     // the blobs and saving the project used to happen first, which is what left
     // the button looking dead for a couple of seconds on a long rip.
+    const blocker = audioBlocker(getOrderedAudios());
+    if (blocker) { setMessage(blocker); return; }
     const spec = buildRenderSpec();
     // Bailing silently here looked exactly like a render that started and did
     // nothing: the button is enabled off selectedVideoAudios, but the spec is
@@ -5687,6 +5728,8 @@ export default function RipTagPage() {
     const plan = buildBatchPlan();
     if (!plan.length) { setMessage("Nothing to batch render — select at least one audio track and one image."); return; }
     if (plan.length < 2) { setMessage("Render Batch makes one video per track, so it needs at least two. For a single track, use Render Concat."); return; }
+    const blocker = audioBlocker(plan.map(p => p.audio));
+    if (blocker) { setMessage(blocker); return; }
     setShowVideoLogs(true);
     // Drop the previous run's finished/cancelled rows so the progress list shows
     // this batch only — a smaller plan would otherwise leave orphans behind.
@@ -7788,6 +7831,7 @@ export default function RipTagPage() {
                                   {range.isClipped && <span className={styles.clipBadge} title={`Clipped to ${formatTime(range.clipStart)} – ${formatTime(range.clipEnd)}`}> · clip</span>}
                                 </td>
                                 <td>
+                                  {t.issue && <span className={styles.durUnknown} title={`Can't be rendered: ${t.issue}.`}>⚠ unsupported · </span>}
                                   {!range.durKnown
                                     ? <span className={styles.durUnknown} title="Couldn't read this file's length from its header. Type a start and end time to clip it anyway.">unknown</span>
                                     : range.isClipped ? `${formatTime(range.clipDur)} / ${formatTime(range.fullDur)}` : formatTime(range.fullDur)}
@@ -7859,7 +7903,7 @@ export default function RipTagPage() {
                                     <TrackClipPanel
                                       track={t}
                                       range={range}
-                                      onChange={(start, end) => setTrackClips(prev => ({ ...prev, [trackIdx]: { start, end } }))}
+                                      onChange={(start, end) => setTrackClips(prev => ({ ...prev, [trackIdx]: { start, end, uid: t.uid } }))}
                                       onReset={() => setTrackClips(prev => { const n = { ...prev }; delete n[trackIdx]; return n; })}
                                     />
                                   </td>
@@ -10204,12 +10248,33 @@ function TrackClipPanel({ track, range, onChange, onReset }) {
     // With an unreadable duration there is nothing sane to clamp against —
     // clamping to 0 is what made every typed start time snap back to 0:00.
     const limit = durKnown ? fullDur : Infinity;
-    const ns = Math.max(0, Math.min(limit, newStart));
-    const ne = Math.max(ns, Math.min(limit, newEnd));
+    let ns = Math.max(0, Math.min(limit, newStart));
+    let ne = Math.max(ns, Math.min(limit, newEnd));
+    if (durKnown && newEnd - ns < MIN_CLIP_SEC) {
+      // The edge being edited crossed the other one, e.g. Start moved past End
+      // on the way to a later clip. Keep the edit and open up the other side.
+      if (newStart !== start) ne = fullDur;
+      else { ns = 0; ne = Math.max(0, Math.min(limit, newEnd)); }
+      // Still nothing to play (End at 0:00, Start at the very end): put the
+      // fields back rather than storing a 0-second clip.
+      if (ne - ns < MIN_CLIP_SEC) {
+        setStartText(formatClock(start)); setEndText(formatClock(end));
+        return;
+      }
+    }
     setStart(ns); setEnd(ne);
     setStartText(formatClock(ns)); setEndText(formatClock(ne));
     if (ns === 0 && ne === fullDur) onReset();
     else onChange(ns, ne);
+  };
+
+  // The fields show whole seconds, so re-parsing untouched text would shave the
+  // fraction off and turn a full track into a clip. An emptied End means "to the
+  // end of the track", not 0:00.
+  const commitStartText = () => { if (startText !== formatClock(start)) commit(parseClock(startText), end); };
+  const commitEndText = () => {
+    if (endText === formatClock(end)) return;
+    commit(start, !endText.trim() && durKnown ? fullDur : parseClock(endText));
   };
 
   const playClip = () => {
@@ -10349,8 +10414,8 @@ function TrackClipPanel({ track, range, onChange, onReset }) {
             type="text" inputMode="numeric" placeholder={clockPlaceholder}
             value={startText}
             onChange={e => setStartText(e.target.value)}
-            onBlur={() => commit(parseClock(startText), end)}
-            onKeyDown={e => { if (e.key === "Enter") { commit(parseClock(startText), end); e.target.blur(); } }}
+            onBlur={commitStartText}
+            onKeyDown={e => { if (e.key === "Enter") e.target.blur(); }}
           />
           <button type="button" onClick={setStartHere} title="Use current playhead">⏱</button>
         </label>
@@ -10360,8 +10425,8 @@ function TrackClipPanel({ track, range, onChange, onReset }) {
             type="text" inputMode="numeric" placeholder={clockPlaceholder}
             value={endText}
             onChange={e => setEndText(e.target.value)}
-            onBlur={() => commit(start, parseClock(endText))}
-            onKeyDown={e => { if (e.key === "Enter") { commit(start, parseClock(endText)); e.target.blur(); } }}
+            onBlur={commitEndText}
+            onKeyDown={e => { if (e.key === "Enter") e.target.blur(); }}
           />
           <button type="button" onClick={setEndHere} title="Use current playhead">⏱</button>
         </label>

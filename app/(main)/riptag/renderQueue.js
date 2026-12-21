@@ -22,6 +22,19 @@ const listeners = new Set();
 let pumping = false;
 
 const LOG_LIMIT = 300;
+// The opening lines describe the inputs and codecs — the part that explains a
+// bad render — so they are kept when a long encode overflows the buffer.
+const LOG_HEAD = 120;
+const LOG_GAP = "… older lines trimmed …";
+const isStatusLine = (line) => /^frame=/.test(line || "");
+
+export function appendLog(logs, line) {
+  // FFmpeg reprints its status twice a second; only the latest one matters.
+  if (isStatusLine(line) && isStatusLine(logs[logs.length - 1])) return [...logs.slice(0, -1), line];
+  const next = [...logs, line];
+  if (next.length <= LOG_LIMIT) return next;
+  return [...next.slice(0, LOG_HEAD), LOG_GAP, ...next.slice(next.length - (LOG_LIMIT - LOG_HEAD - 1))];
+}
 
 const publicView = (j) => ({
   jobId: j.jobId,
@@ -136,7 +149,7 @@ export function cancel(jobId) {
   job.status = "cancelled";
   job.endedAt = Date.now();
   job.progress = null;
-  job.logs = [...job.logs, "— Render cancelled —"].slice(-LOG_LIMIT);
+  job.logs = appendLog(job.logs, "— Render cancelled —");
   // Terminating the worker normally makes the in-flight exec() reject, which
   // unwinds the runner. But a job killed between exec calls (or before its
   // FFmpeg instance was registered) may never settle at all, so the runner also
@@ -211,9 +224,7 @@ async function pump() {
 
   const ctx = {
     onLog: (line) => {
-      job.logs = job.logs.length >= LOG_LIMIT
-        ? [...job.logs.slice(1), line]
-        : [...job.logs, line];
+      job.logs = appendLog(job.logs, line);
       dirty = true;
     },
     onProgress: (p) => { job.progress = p; dirty = true; },
